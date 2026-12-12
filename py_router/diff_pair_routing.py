@@ -6051,6 +6051,50 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
     cells are released when the pair is done. A route with no such via is
     never re-routed.
     """
+    # Same-pair failure cache: a failed pair is re-searched once per outer
+    # round (main pass, every rip-up round, rescue) at copper the pair never
+    # gets past -- on One-Air-Max the same 22.7k-iteration search repeats 7
+    # times. A search is deterministic for the same copper, so a failed result
+    # is cached under the copper epoch + geometry and replayed instead of
+    # re-run. Pure memoization: same inputs, same return value, no search.
+    _cache_key = (diff_pair.p_net_id, diff_pair.n_net_id,
+                  getattr(pcb_data, '_copper_epoch', 0),
+                  round(config.grid_step, 4), round(config.clearance, 4),
+                  round(config.track_width, 4), round(config.via_size, 4))
+    _fc = getattr(pcb_data, '_diff_pair_fail_cache', None)
+    if _fc is None:
+        _fc = pcb_data._diff_pair_fail_cache = {}
+    _hit = _fc.get(_cache_key)
+    if _hit is not None:
+        return dict(_hit)
+
+    # Budget decay across oracle rounds: the same pair is re-searched every
+    # round at FULL probe budget even after it failed; on One-Air-Max that is
+    # 3 x ~1.5 min of identical long search. The first attempt keeps the full
+    # budget (a pair that CAN route must still get the real search); later
+    # attempts shrink it (x1/2, x1/4) so a hopeless pair stops re-paying.
+    _fcnt = getattr(pcb_data, '_diff_pair_fail_count', None)
+    if _fcnt is None:
+        _fcnt = pcb_data._diff_pair_fail_count = {}
+    _pair_key = (diff_pair.p_net_id, diff_pair.n_net_id)
+    _fails = _fcnt.get(_pair_key, 0)
+    _probe = int(getattr(config, 'max_probe_iterations', 0) or 0)
+    _maxi = int(getattr(config, 'max_iterations', 0) or 0)
+    if _fails >= 1 and (_probe > 0 or _maxi > 0):
+        _cap = max(50, _probe >> min(2, _fails)) if _probe > 0 else 0
+        _micap = max(20000, _maxi >> min(2, _fails)) if _maxi > 0 else 0
+        _kw = {}
+        if _cap and _cap < _probe:
+            _kw['max_probe_iterations'] = _cap
+        if _micap and _micap < _maxi:
+            _kw['max_iterations'] = _micap
+        if _kw:
+            from dataclasses import replace as _dc_replace
+            try:
+                config = _dc_replace(config, **_kw)
+            except Exception:
+                pass
+
     blocked = []
     spent = 0
     try:
@@ -6062,6 +6106,9 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
                 spent += result.get('iterations', 0) or 0
                 result['iterations'] = spent
             if not cells or _round == _VIA_SITE_ROUNDS:
+                if isinstance(result, dict) and result.get('failed'):
+                    _fc[_cache_key] = dict(result)
+                    _fcnt[_pair_key] = _fails + 1
                 return result
             have = set(blocked)
             new = [c for c in cells if c not in have]
